@@ -28,7 +28,7 @@ Run only one GPU controller against the same cards at a time. Controls in the We
 
 ### Manual template installation
 
-The public image is `ghcr.io/0sy/gpu-tuner-unraid:latest`. Versioned tags are also available, including `1.3.1-unraid.1-beta.3`.
+The public image is `ghcr.io/0sy/gpu-tuner-unraid:latest`. Versioned tags are also available, including the currently published `1.3.1-unraid.1-beta.3` and the next candidate `1.4.0-unraid.1-beta.1` once published.
 
 Download [gpu-tuner.xml](https://raw.githubusercontent.com/0sy/gpu-tuner-unraid/main/templates/gpu-tuner.xml) and save it on Unraid as:
 
@@ -131,3 +131,7 @@ The template's 45-second stop timeout allows supervised shutdown and automatic f
 - **Icon missing:** the template uses the public [PNG icon](https://raw.githubusercontent.com/0sy/gpu-tuner-unraid/main/icon.png). Refresh the Unraid Docker page and check that the server can download that URL.
 
 Report Unraid packaging issues at [0sy/gpu-tuner-unraid/issues](https://github.com/0sy/gpu-tuner-unraid/issues). Include the Unraid version, NVIDIA driver version, GPU model, image tag and relevant logs. Remove passwords, session tokens and credential hashes before sharing files or logs.
+
+## Help and config builder
+
+The WebUI includes the upstream GPU Tuner 1.4.0 Help panel, (i) explanatory pop-ups and a read-only Config files builder. It drafts hosts.json (appdata/ui/.config/gpu-tuner/hosts.json) and config/config.json with validation and shows install commands for the Unraid appdata path.

@@ -5,13 +5,14 @@ import hmac
 import json
 import os
 import secrets
+import stat
 import tempfile
 import threading
 import time
 
 
 def _digest(value):
-    return hashlib.sha256(value.encode("utf-8")).hexdigest()
+    return hashlib.sha256(value.encode("utf-8", "surrogatepass")).hexdigest()
 
 
 class BrowserSessions:
@@ -24,8 +25,21 @@ class BrowserSessions:
         self.lock = threading.Lock()
         if persistence_path:
             try:
-                with open(persistence_path, encoding="ascii") as f:
-                    doc = json.loads(f.read(65537))
+                fd = os.open(
+                    persistence_path,
+                    os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0),
+                )
+                try:
+                    info = os.fstat(fd)
+                    if not stat.S_ISREG(info.st_mode) or info.st_size > 65537:
+                        raise ValueError("invalid session store")
+                    with os.fdopen(fd, "rb") as f:
+                        fd = None
+                        raw = f.read(65537)
+                finally:
+                    if fd is not None:
+                        os.close(fd)
+                doc = json.loads(raw.decode("ascii"))
                 if not isinstance(doc, list) or len(doc) > max_sessions:
                     raise ValueError("invalid session store")
                 for entry in doc:

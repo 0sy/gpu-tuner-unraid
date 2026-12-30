@@ -24,6 +24,7 @@ WORKDIR /opt/gpu-tuner
 
 COPY gpu_tuner/ ./gpu_tuner/
 COPY web/ ./web/
+COPY examples/ ./examples/
 COPY gpu-tuner gpu-tunerd ./
 
 RUN chmod -R a+rX /opt/gpu-tuner \

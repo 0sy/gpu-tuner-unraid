@@ -20,14 +20,17 @@ import os
 import re
 import secrets
 import socket
+import stat
 import subprocess
 import sys
+import tempfile
+import threading
 import time
 from http import cookies
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlsplit
 
-from . import __version__, hosts, hub, proto
+from . import __version__, configcheck, hosts, hub, proto
 from .daemon import DEFAULT_SOCKET
 from .nvml import REASONS
 from .browser_sessions import BrowserSessions
@@ -42,35 +45,85 @@ NONCE_RE = re.compile(r"^[A-Za-z0-9_-]{32,64}$")
 WEB = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "web")
 STATIC = {"/": ("index.html", "text/html; charset=utf-8"),
           "/app.js": ("app.js", "text/javascript; charset=utf-8"),
+          "/help.js": ("help.js", "text/javascript; charset=utf-8"),
+          "/config.js": ("config.js", "text/javascript; charset=utf-8"),
+          "/help.en.json": ("help.en.json", "application/json"),
+          "/info.en.json": ("info.en.json", "application/json"),
           "/style.css": ("style.css", "text/css; charset=utf-8"),
           "/theme.js": ("theme.js", "text/javascript; charset=utf-8"),
           "/login": ("login.html", "text/html; charset=utf-8"),
           "/login.js": ("login.js", "text/javascript; charset=utf-8")}
+APPLY_MAX_BODY = 16384
+# /api/validate-config carries a whole draft file as a JSON string: the loader's own 64 KiB cap,
+# plus room for JSON escaping. It reads, parses and answers; it never writes or runs anything.
+VALIDATE_MAX_BODY = 2 * configcheck.MAX_TEXT + 1024
+VALIDATE_SLOTS = 2                    # parsing is cheap, but a local process must not pin every thread
+BODY_DEADLINE_S = 10                  # a whole request body, not each recv: a trickle can't hold a thread
 
 
 def config_dir():
     # ~/.config on purpose, not $XDG_CONFIG_HOME: a snap-launched terminal points that at
     # ~/snap/<app>/…, and `gpu-tuner open` from the launcher must find the same token dir.
     path = os.path.join(os.path.expanduser("~"), ".config", "gpu-tuner")
-    os.makedirs(os.path.join(path, "nonces"), mode=0o700, exist_ok=True)
-    os.chmod(path, 0o700)
+    nonces = os.path.join(path, "nonces")
+    os.makedirs(nonces, mode=0o700, exist_ok=True)
+    try:
+        os.chmod(path, 0o700)
+        os.chmod(nonces, 0o700)
+    except OSError:
+        pass
     return path
+
+
+def _read_small_text_file(path, limit):
+    """Read a small regular file without following symlinks; fail closed on anything odd."""
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+    except OSError:
+        return None
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_size > limit:
+            return None
+        with os.fdopen(fd, "r", encoding="ascii") as f:
+            fd = None
+            return f.read(limit + 1)
+    except (OSError, UnicodeError):
+        return None
+    finally:
+        if fd is not None:
+            os.close(fd)
+
+
+def desktop_auth_enabled():
+    return os.environ.get("GPU_TUNER_DESKTOP_AUTH", "1").strip() != "0"
 
 
 def session_token():
     path = os.path.join(config_dir(), "token")
-    try:
-        with open(path) as f:
-            tok = f.read().strip()
-        if len(tok) >= 32:
-            os.chmod(path, 0o600)
+    stored = _read_small_text_file(path, 256)
+    if stored is not None:
+        tok = stored.strip()
+        if re.fullmatch(r"[A-Za-z0-9_-]{32,128}", tok):
+            try:
+                os.chmod(path, 0o600)
+            except OSError:
+                pass
             return tok
-    except FileNotFoundError:
-        pass
     tok = secrets.token_urlsafe(32)
-    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(fd, "w") as f:
-        f.write(tok)
+    directory = config_dir()
+    fd, temporary = tempfile.mkstemp(prefix=".token-", dir=directory)
+    try:
+        with os.fdopen(fd, "w", encoding="ascii") as f:
+            os.fchmod(f.fileno(), 0o600)
+            f.write(tok)
+            f.flush()
+            os.fsync(f.fileno())
+        os.chmod(temporary, 0o600)
+        os.replace(temporary, path)
+    finally:
+        if os.path.exists(temporary):
+            os.unlink(temporary)
     return tok
 
 
@@ -88,7 +141,10 @@ def redeem_nonce(nonce):
     for name in os.listdir(ndir):                     # sweep anything stale while we are here
         p = os.path.join(ndir, name)
         try:
-            if now - os.stat(p).st_mtime > NONCE_TTL_S and name != nonce:
+            info = os.lstat(p)
+            if not stat.S_ISREG(info.st_mode):
+                continue
+            if now - info.st_mtime > NONCE_TTL_S and name != nonce:
                 os.unlink(p)
         except OSError:
             pass
@@ -96,7 +152,10 @@ def redeem_nonce(nonce):
         return False
     path = os.path.join(ndir, nonce)
     try:
-        fresh = now - os.stat(path).st_mtime <= NONCE_TTL_S
+        info = os.lstat(path)
+        if not stat.S_ISREG(info.st_mode):
+            return False
+        fresh = now - info.st_mtime <= NONCE_TTL_S
         os.unlink(path)
         return fresh
     except OSError:
@@ -172,15 +231,71 @@ def public_url_host(value):
         raise ValueError(f"Invalid GPU_TUNER_PUBLIC_URL: {exc}") from exc
 
 
-def make_handler(h: hub.Hub, token: str, port: int, cookie: str = COOKIE, demo: bool = False):
+def _tilde(path):
+    home = os.path.expanduser("~")
+    return "~" + path[len(home):] if path == home or path.startswith(home + os.sep) else path
+
+
+def config_json(h: hub.Hub, demo=False, hosts_from_file=False, hosts_path=None):
+    """GET /api/config: what the config builder may load. Read-only, and nothing secret: the hosts
+    the page is running with (already validated at startup, re-serialized from the parsed objects),
+    the shipped example, and a config.json template from the daemon's own defaults. See
+    configcheck's docstring for why each is safe; demo mode reads nothing real."""
+    uid = configcheck.DEMO_UID if demo else os.getuid()
+    if demo:
+        hosts_display = "~/.config/gpu-tuner/hosts.json"
+    else:
+        hosts_display = (
+            os.environ.get("GPU_TUNER_HOSTS_DISPLAY_PATH", "").strip()
+            or _tilde(hosts_path or hosts.HOSTS_FILE)
+        )
+    config_path = (
+        os.environ.get("GPU_TUNER_CONFIG_DISPLAY_PATH", "").strip()
+        or "/etc/gpu-tuner/config.json"
+    )
+    return {
+        "demo": demo,
+        "hosts": {
+            "path": hosts_display,
+            "from_file": bool(hosts_from_file and not demo),
+            "running": configcheck.hosts_doc(h.hosts),
+            "example": configcheck.example_doc(),
+            "restart": os.environ.get(
+                "GPU_TUNER_UI_RESTART_CMD", "systemctl --user restart gpu-tuner-ui"
+            ),
+            "check": os.environ.get(
+                "GPU_TUNER_HOSTS_CHECK_CMD", "./gpu-tuner hosts --check"
+            ),
+            "owner": os.environ.get("GPU_TUNER_HOSTS_OWNER", "").strip(),
+        },
+        "config": {
+            "path": config_path,
+            "template": configcheck.config_template(uid),
+            "restart": os.environ.get(
+                "GPU_TUNER_DAEMON_RESTART_CMD", "sudo systemctl restart gpu-tunerd"
+            ),
+            "log": os.environ.get(
+                "GPU_TUNER_DAEMON_LOG_CMD", "journalctl -u gpu-tunerd -n 5"
+            ),
+            "sudo": os.environ.get("GPU_TUNER_CONFIG_USE_SUDO", "1") != "0",
+            "dir_mode": os.environ.get("GPU_TUNER_CONFIG_DIR_MODE", "755"),
+        },
+    }
+
+
+def make_handler(h: hub.Hub, token: str, port: int, cookie: str = COOKIE, demo: bool = False,
+                 hosts_from_file: bool = False, hosts_path: str = None):
     """The page's request handler. `cookie` names the session cookie: demo mode uses its own, so
-    signing in to a demo never replaces the real page's cookie (cookies ignore the port)."""
+    signing in to a demo never replaces the real page's cookie (cookies ignore the port).
+    hosts_from_file/hosts_path only describe where the page's machine list came from, for the
+    config builder; nothing here reads that file again."""
     allowed_hosts = {f"127.0.0.1:{port}", f"localhost:{port}"}
     lan_ip = os.environ.get("GPU_TUNER_LAN_IP", "").strip()
     if lan_ip:
         import ipaddress
         lan_ip = str(ipaddress.IPv4Address(lan_ip))
         allowed_hosts.add(f"{lan_ip}:{port}")
+    token = token or ""
     public_url = os.environ.get("GPU_TUNER_PUBLIC_URL", "").strip()
     public_host = public_url_host(public_url)
 
@@ -192,6 +307,7 @@ def make_handler(h: hub.Hub, token: str, port: int, cookie: str = COOKIE, demo: 
     browser_sessions = BrowserSessions(
         persistence_path=os.path.join(config_dir(), "browser-sessions.json"),
     )
+    validate_slots = threading.BoundedSemaphore(VALIDATE_SLOTS)
 
     class Handler(BaseHTTPRequestHandler):
         server_version = "gpu-tuner"
@@ -204,24 +320,36 @@ def make_handler(h: hub.Hub, token: str, port: int, cookie: str = COOKIE, demo: 
         def _send(self, code, body, ctype="application/json", extra=()):
             # allow_nan=False: one NaN would make the browser's JSON.parse throw and blank the page
             data = body if isinstance(body, bytes) else json.dumps(body, allow_nan=False).encode()
-            self.send_response(code)
-            self.send_header("Content-Type", ctype)
-            self.send_header("Content-Length", str(len(data)))
-            self.send_header("Cache-Control", "no-store")
-            self.send_header("X-Content-Type-Options", "nosniff")
-            self.send_header("X-Frame-Options", "DENY")
-            self.send_header("Referrer-Policy", "no-referrer")
-            self.send_header("Content-Security-Policy",
-                             "default-src 'none'; script-src 'self'; style-src 'self'; "
-                             "connect-src 'self'; img-src 'self' data:; base-uri 'none'; "
-                             "form-action 'none'; frame-ancestors 'none'")
-            refresh = getattr(self, "_remembered_token", None)
-            if refresh and not any(k.lower() == "set-cookie" for k, _ in extra):
-                self.send_header("Set-Cookie", self._browser_cookie(refresh, True))
-            for k, v in extra:
-                self.send_header(k, v)
-            self.end_headers()
-            self.wfile.write(data)
+            try:
+                self.send_response(code)
+                self.send_header("Content-Type", ctype)
+                self.send_header("Content-Length", str(len(data)))
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("X-Content-Type-Options", "nosniff")
+                self.send_header("X-Frame-Options", "DENY")
+                self.send_header("Referrer-Policy", "no-referrer")
+                self.send_header("Permissions-Policy", "camera=(), microphone=(), geolocation=(), usb=()")
+                self.send_header("Cross-Origin-Resource-Policy", "same-origin")
+                self.send_header("Cross-Origin-Opener-Policy", "same-origin")
+                if (
+                    urlsplit(public_url).scheme == "https"
+                    and self.headers.get("Host") == public_host
+                ):
+                    self.send_header("Strict-Transport-Security", "max-age=31536000")
+                self.send_header("Content-Security-Policy",
+                                 "default-src 'none'; script-src 'self'; style-src 'self'; "
+                                 "connect-src 'self'; img-src 'self' data:; base-uri 'none'; "
+                                 "form-action 'none'; frame-ancestors 'none'")
+                refresh = getattr(self, "_remembered_token", None)
+                if refresh and not any(k.lower() == "set-cookie" for k, _ in extra):
+                    self.send_header("Set-Cookie", self._browser_cookie(refresh, True))
+                for k, v in extra:
+                    self.send_header(k, v)
+                self.end_headers()
+                self.wfile.write(data)
+            except OSError:
+                # A client that disconnects mid-response must not fill the service log with traces.
+                pass
 
         def _authed(self):
             jar = cookies.SimpleCookie()
@@ -232,9 +360,15 @@ def make_handler(h: hub.Hub, token: str, port: int, cookie: str = COOKIE, demo: 
             got = jar.get(cookie)
             if got is None:
                 return False
-            if hmac.compare_digest(got.value, token):
+            if token and hmac.compare_digest(
+                got.value.encode("utf-8", "surrogatepass"),
+                token.encode("utf-8", "surrogatepass"),
+            ):
                 return True
-            if not browser_sessions.valid(got.value, self._password_credential()):
+            try:
+                if not browser_sessions.valid(got.value, self._password_credential()):
+                    return False
+            except UnicodeError:
                 return False
             if browser_sessions.remembered(got.value):
                 self._remembered_token = got.value
@@ -254,20 +388,97 @@ def make_handler(h: hub.Hub, token: str, port: int, cookie: str = COOKIE, demo: 
 
         def _password_credential(self):
             """Read the current credential without performing password hashing."""
-            try:
-                with open(os.path.join(config_dir(), "password.hash"), encoding="ascii") as f:
-                    stored = f.read(256).strip()
+            stored = _read_small_text_file(
+                os.path.join(config_dir(), "password.hash"), 256
+            )
+            if stored is not None:
+                stored = stored.strip()
                 if valid_password_hash(stored):
                     return stored
-            except (OSError, ValueError, UnicodeError):
-                pass
             return None
+
+        def _read_body(self, length):
+            """Exactly `length` bytes within BODY_DEADLINE_S overall, or None (too slow, or the
+            client went away). The class timeout alone is per recv, so a byte every few seconds
+            would hold this thread for as long as the client liked."""
+            deadline = time.monotonic() + BODY_DEADLINE_S
+            chunks, got = [], 0
+            try:
+                while got < length:
+                    left = deadline - time.monotonic()
+                    if left <= 0:
+                        return None
+                    self.connection.settimeout(left)
+                    chunk = self.rfile.read1(length - got)
+                    if not chunk:
+                        return None
+                    chunks.append(chunk)
+                    got += len(chunk)
+            except OSError:                   # includes the socket timeout
+                return None
+            finally:
+                try:
+                    self.connection.settimeout(self.timeout)
+                except OSError:
+                    pass
+            return b"".join(chunks)
+
+        def _body(self, max_len):
+            """The request body, or None after answering (400 bad length, 408 too slow)."""
+            try:
+                length = int(self.headers.get("Content-Length", "0"))
+            except ValueError:
+                length = -1
+            if not 0 < length <= max_len:
+                self._send(400, {"ok": False, "error": "bad request: bad length"})
+                return None
+            data = self._read_body(length)
+            if data is None:
+                self.close_connection = True
+                try:
+                    self._send(408, {"ok": False, "error": "the request body did not arrive in time"})
+                except OSError:
+                    pass
+                return None
+            return data
 
         def _gate(self):
             if self.headers.get("Host") not in allowed_hosts:
                 self._send(421, {"error": "bad host"})
                 return False
             return True
+
+        def _split_target(self):
+            try:
+                return urlsplit(self.path)
+            except ValueError:
+                self._send(400, {"error": "bad request"})
+                return None
+
+        def setup(self):
+            super().setup()
+            self._connection_timer = threading.Timer(15.0, self._abort_connection)
+            self._connection_timer.daemon = True
+            self._connection_timer.start()
+
+        def finish(self):
+            timer = getattr(self, "_connection_timer", None)
+            if timer is not None:
+                timer.cancel()
+            try:
+                super().finish()
+            except OSError:
+                pass
+
+        def _abort_connection(self):
+            try:
+                self.connection.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+            try:
+                self.connection.close()
+            except OSError:
+                pass
 
         def _static_body(self, name):
             with open(os.path.join(WEB, name), "rb") as f:
@@ -276,17 +487,21 @@ def make_handler(h: hub.Hub, token: str, port: int, cookie: str = COOKIE, demo: 
                 container = os.environ.get("HOST_CONTAINERNAME", "gpu-tuner")
                 if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}", container):
                     container = "gpu-tuner"
-                body = body.replace(b"docker exec -it gpu-tuner ",
-                                    f"docker exec -it {container} ".encode("ascii"))
+                body = body.replace(
+                    b"docker exec -it gpu-tuner ",
+                    f"docker exec -it {container} ".encode("ascii"),
+                )
             return body
 
         def do_GET(self):
             if not self._gate():
                 return
-            url = urlsplit(self.path)
+            url = self._split_target()
+            if url is None:
+                return
             qs = parse_qs(url.query)
             if url.path == "/" and "nonce" in qs:
-                if redeem_nonce(qs["nonce"][0]):
+                if token and redeem_nonce(qs["nonce"][0]):
                     self._send(303, b"", "text/plain", extra=(
                         ("Location", "/"),
                         ("Set-Cookie", f"{cookie}={token}; HttpOnly; SameSite=Strict{self._cookie_security()}; Path=/")))
@@ -313,9 +528,19 @@ def make_handler(h: hub.Hub, token: str, port: int, cookie: str = COOKIE, demo: 
                 return
             if url.path in STATIC:
                 name, ctype = STATIC[url.path]
-                self._send(200, self._static_body(name), ctype)
+                try:
+                    data = self._static_body(name)
+                except FileNotFoundError:
+                    self._send(404, {"error": "not found"})
+                    return
+                except OSError:
+                    self._send(500, {"error": "cannot read that file"})
+                    return
+                self._send(200, data, ctype)
             elif url.path == "/api/state":
                 self._send(200, state_json(h, demo))
+            elif url.path == "/api/config":
+                self._send(200, config_json(h, demo, hosts_from_file, hosts_path))
             elif url.path == "/api/history":
                 try:
                     window = int(qs.get("window", ["300"])[0])
@@ -346,12 +571,16 @@ def make_handler(h: hub.Hub, token: str, port: int, cookie: str = COOKIE, demo: 
                 self._send(400, {"error": "invalid request"})
                 return
 
-            if not login_limiter.allow():
-                self._send(429, {"error": "too many login attempts"})
+            raw_body = self._read_body(length)
+            if raw_body is None:
+                self.close_connection = True
+                try:
+                    self._send(408, {"error": "the request body did not arrive in time"})
+                except OSError:
+                    pass
                 return
-
             try:
-                body = json.loads(self.rfile.read(length))
+                body = json.loads(raw_body)
                 if (not isinstance(body, dict) or "password" not in body
                         or set(body) - {"password", "remember"}):
                     raise ValueError("invalid body")
@@ -374,10 +603,16 @@ def make_handler(h: hub.Hub, token: str, port: int, cookie: str = COOKIE, demo: 
                 self._send(503, {"error": "password authentication unavailable"})
                 return
 
+            client = self.client_address[0]
+            if not login_limiter.allow(client):
+                self._send(429, {"error": "too many login attempts"})
+                return
+
             if not verify_password(password, stored):
                 self._send(401, {"error": "invalid credentials"})
                 return
 
+            login_limiter.reset(client)
             browser_token = browser_sessions.create(
                 stored, remember=remember,
             )
@@ -393,7 +628,10 @@ def make_handler(h: hub.Hub, token: str, port: int, cookie: str = COOKIE, demo: 
         def do_POST(self):
             if not self._gate():
                 return
-            if urlsplit(self.path).path == "/api/login":
+            url = self._split_target()
+            if url is None:
+                return
+            if url.path == "/api/login":
                 self._password_login()
                 return
             if not self._authed():
@@ -402,7 +640,7 @@ def make_handler(h: hub.Hub, token: str, port: int, cookie: str = COOKIE, demo: 
             if self.headers.get("Origin") not in origins:
                 self._send(403, {"error": "cross-origin request refused"})
                 return
-            if urlsplit(self.path).path == "/api/logout":
+            if url.path == "/api/logout":
                 jar = cookies.SimpleCookie()
                 try:
                     jar.load(self.headers.get("Cookie", ""))
@@ -410,7 +648,9 @@ def make_handler(h: hub.Hub, token: str, port: int, cookie: str = COOKIE, demo: 
                     self._send(400, {"error": "invalid cookie"})
                     return
                 current = jar.get(cookie)
-                if current is not None and not hmac.compare_digest(current.value, token):
+                if current is not None and (
+                    not token or not hmac.compare_digest(current.value, token)
+                ):
                     browser_sessions.revoke(current.value)
                 self._send(
                     200,
@@ -421,17 +661,20 @@ def make_handler(h: hub.Hub, token: str, port: int, cookie: str = COOKIE, demo: 
                     ),),
                 )
                 return
-            if urlsplit(self.path).path != "/api/apply":
+            if url.path not in ("/api/apply", "/api/validate-config"):
                 self._send(404, {"error": "not found"})
                 return
             if self.headers.get("Content-Type", "").split(";")[0].strip() != "application/json":
                 self._send(415, {"error": "application/json only"})
                 return
+            if url.path == "/api/validate-config":
+                self._validate()
+                return
+            body = self._body(APPLY_MAX_BODY)
+            if body is None:
+                return
             try:
-                length = int(self.headers.get("Content-Length", "0"))
-                if not 0 < length <= 16384:
-                    raise ValueError("bad length")
-                req = proto.decode_line(self.rfile.read(length))
+                req = proto.decode_line(body)
                 if req.get("op") not in proto.APPLY_OPS:
                     raise ValueError("unknown op")
                 # Which machine: required once there is more than one; never inferred from a GPU UUID.
@@ -445,6 +688,36 @@ def make_handler(h: hub.Hub, token: str, port: int, cookie: str = COOKIE, demo: 
                 return
             code, resp = h.apply(hid, {k: req[k] for k in proto.APPLY_KEYS if k in req})
             self._send(code, resp)
+
+        def _validate(self):
+            """POST /api/validate-config {"kind": "hosts"|"config", "text": "..."}: the real loaders'
+            rules on a draft. Reads the body, parses, answers. It reads no file contents and writes
+            none, and involves no socket, daemon op or subprocess, so it cannot change anything
+            anywhere. (The only file it looks at is whether the page's ssh key EXISTS, for a hint.)"""
+            body = self._body(VALIDATE_MAX_BODY)
+            if body is None:
+                return
+            if not validate_slots.acquire(blocking=False):
+                self._send(429, {"ok": False, "error": "busy: try again in a moment"})
+                return
+            try:
+                try:
+                    req = proto.decode_line(body)
+                    if set(req) != {"kind", "text"}:
+                        raise ValueError('send exactly {"kind", "text"}')
+                    resp = configcheck.check(req["kind"], req["text"], demo=demo,
+                                             page_uid=None if demo else os.getuid())
+                except ValueError as e:
+                    self._send(400, {"ok": False, "error": f"bad request: {e}"})
+                    return
+                except Exception as e:        # a checker bug: answer, never drop the connection
+                    # Only the exception's type is logged: its message could quote the draft.
+                    sys.stderr.write(f"gpu-tuner: validate-config failed: {type(e).__name__}\n")
+                    self._send(500, {"ok": False, "error": "internal error"})
+                    return
+                self._send(200, resp)
+            finally:
+                validate_slots.release()
 
     return Handler
 
@@ -461,27 +734,73 @@ def make_link(host, socket_path):
     return hub.NodeLink(host, hosts.local_argv(socket_path))
 
 
+class BoundedThreadingHTTPServer(ThreadingHTTPServer):
+    """ThreadingHTTPServer with a hard cap on concurrent client connections."""
+
+    daemon_threads = True
+    request_queue_size = 64
+    max_connections = 64
+
+    def __init__(self, server_address, RequestHandlerClass, *args, **kwargs):
+        self._connection_slots = threading.BoundedSemaphore(self.max_connections)
+        super().__init__(server_address, RequestHandlerClass, *args, **kwargs)
+
+    def process_request(self, request, client_address):
+        if not self._connection_slots.acquire(blocking=False):
+            try:
+                request.close()
+            except OSError:
+                pass
+            return
+        try:
+            super().process_request(request, client_address)
+        except BaseException:
+            self._connection_slots.release()
+            raise
+
+    def process_request_thread(self, request, client_address):
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self._connection_slots.release()
+
+    def handle_error(self, request, client_address):
+        exc = sys.exc_info()[1]
+        if isinstance(exc, (ConnectionError, TimeoutError, OSError)):
+            return
+        super().handle_error(request, client_address)
+
+
 def cmd_serve(args):
     if args.demo:
         from . import demo
         return demo.serve(args.port or demo.DEMO_PORT)
     args.port = args.port or DEFAULT_PORT
-    token = session_token()
+    use_desktop_auth = desktop_auth_enabled()
+    token = session_token() if use_desktop_auth else ""
     try:
         machines = hosts.load_hosts(args.hosts)
     except hosts.HostsError as e:
         sys.exit(f"gpu-tuner: {args.hosts}: {e}")
     h = hub.Hub(machines, lambda m: make_link(m, args.socket))
     h.start()
+    bind = os.environ.get("GPU_TUNER_BIND", "127.0.0.1").strip() or "127.0.0.1"
     try:
-        httpd = ThreadingHTTPServer((os.environ.get("GPU_TUNER_BIND", "127.0.0.1"), args.port), make_handler(h, token, args.port))
+        httpd = BoundedThreadingHTTPServer(
+            (bind, args.port),
+            make_handler(
+                h, token, args.port,
+                hosts_from_file=os.path.isfile(args.hosts),
+                hosts_path=os.path.abspath(args.hosts),
+            ),
+        )
     except OSError as e:
         h.stop()
-        sys.exit(f"gpu-tuner: cannot listen on 127.0.0.1:{args.port}: {e}")
-    httpd.daemon_threads = True
+        sys.exit(f"gpu-tuner: cannot listen on {bind}:{args.port}: {e}")
     names = ", ".join(m["id"] + (f" (ssh {m['ssh']})" if m["ssh"] else "") for m in machines)
-    print(f"gpu-tuner {__version__} on http://127.0.0.1:{args.port}/  managing {names}\n"
-          f"sign in with: gpu-tuner open", flush=True)
+    sign_in = "sign in with: gpu-tuner open" if use_desktop_auth else "sign in with the WebUI password"
+    print(f"gpu-tuner {__version__} on http://{bind}:{args.port}/  managing {names}\n"
+          f"{sign_in}", flush=True)
     try:
         httpd.serve_forever()
     except KeyboardInterrupt:

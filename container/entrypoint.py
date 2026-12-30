@@ -69,6 +69,23 @@ def configure_webui():
     ip = str(addresses.pop())
     os.environ["GPU_TUNER_LAN_IP"] = ip
     os.environ["GPU_TUNER_BIND"] = "0.0.0.0"
+    os.environ["GPU_TUNER_HOSTS_DISPLAY_PATH"] = (
+        "/mnt/user/appdata/gpu-tuner/ui/.config/gpu-tuner/hosts.json"
+    )
+    os.environ["GPU_TUNER_CONFIG_DISPLAY_PATH"] = (
+        "/mnt/user/appdata/gpu-tuner/config/config.json"
+    )
+    os.environ["GPU_TUNER_HOSTS_OWNER"] = "10001:10001"
+    os.environ["GPU_TUNER_HOSTS_CHECK_CMD"] = ""
+    os.environ["GPU_TUNER_UI_RESTART_CMD"] = (
+        "# restart the gpu-tuner container from Unraid's Docker tab"
+    )
+    os.environ["GPU_TUNER_DAEMON_RESTART_CMD"] = (
+        "# restart the gpu-tuner container from Unraid's Docker tab"
+    )
+    os.environ["GPU_TUNER_DAEMON_LOG_CMD"] = "docker logs --tail 5 gpu-tuner"
+    os.environ["GPU_TUNER_CONFIG_USE_SUDO"] = "0"
+    os.environ["GPU_TUNER_CONFIG_DIR_MODE"] = "700"
     print(f"Supervisor: WebUI address http://{ip}:8765", flush=True)
 
 

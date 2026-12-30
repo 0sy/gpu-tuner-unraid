@@ -13,8 +13,14 @@ from http.server import ThreadingHTTPServer
 
 import sys
 sys.path.insert(0, "/opt/gpu-tuner")
+from gpu_tuner import hosts as gpu_hosts
 from gpu_tuner.password_auth import verify_password
 from gpu_tuner.server import make_handler
+
+
+class _Hub:
+    def __init__(self):
+        self.hosts = gpu_hosts.default_hosts()
 
 # The installed entrypoint has no .py extension.
 from importlib.machinery import SourceFileLoader
@@ -137,7 +143,7 @@ os.environ["GPU_TUNER_PUBLIC_URL"] = "http://192.0.2.10:18765"
 os.environ["GPU_TUNER_LAN_IP"] = ""
 entrypoint.as_ui_user()
 assert os.getuid() == 10001
-server = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(None, secrets.token_urlsafe(32), 8765))
+server = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(_Hub(), secrets.token_urlsafe(32), 8765))
 thread = threading.Thread(target=server.serve_forever, daemon=True)
 thread.start()
 
@@ -163,6 +169,16 @@ try:
     cookie = headers["Set-Cookie"].split(";", 1)[0]
     assert request("GET", "/", cookie=cookie)[0] == 200
     assert request("GET", "/app.js", cookie=cookie)[0] == 200
+    assert request("GET", "/help.en.json", cookie=cookie)[0] == 200
+    config_status, _, config_body = request("GET", "/api/config", cookie=cookie)
+    assert config_status == 200, config_status
+    config_doc = json.loads(config_body)
+    assert config_doc["config"]["template"]["allowed_uid"] == os.getuid()
+    validate_status, _, validate_body = request(
+        "POST", "/api/validate-config", json.dumps({"kind": "config", "text": "{}"}), cookie=cookie
+    )
+    assert validate_status == 200, validate_status
+    assert json.loads(validate_body)["ok"] is True
     assert request("POST", "/api/logout", cookie=cookie)[0] == 200
     assert request("GET", "/app.js", cookie=cookie)[0] == 401
 finally:

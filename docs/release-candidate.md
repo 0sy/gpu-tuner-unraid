@@ -1,5 +1,7 @@
 # Unraid beta release
 
+Next candidate version: `1.4.0-unraid.1-beta.1`, based on upstream GPU Tuner 1.4.0.
+
 First beta image tag: `1.3.1-unraid.1-beta.1`, based on upstream GPU Tuner 1.3.1.
 
 The fork adds Unraid Docker packaging, persistent appdata, a password login page, independent browser sessions, remembered logins across container recreation, password-reset command and recovery guidance, light/dark mode controls and a Community Applications template. It preserves upstream MIT attribution.
@@ -13,6 +15,7 @@ The fork adds Unraid Docker packaging, persistent appdata, a password login page
 - `.github/workflows/tests.yml`: container-based Unraid, installed-image and offline upstream checks.
 - `.github/workflows/publish.yml`: manually dispatched build/test/push pipeline. No automatic publishing on commit or tag creation.
 - `docs/unraid.md`: installation, credential recovery, remembered-login behavior and old-layout migration.
+- Upstream GPU Tuner 1.4.0 merged: Help panel, (i) pop-ups, read-only config builder, config bounds and HTTP hardening; container paths/commands and bundled example assets are adapted for the Unraid image.
 
 ## Publication status
 

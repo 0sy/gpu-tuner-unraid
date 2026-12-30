@@ -3,6 +3,8 @@
 !gpu_tuner/**
 !web/
 !web/**
+!examples/
+!examples/**
 !gpu-tuner
 !gpu-tunerd
 !container/
