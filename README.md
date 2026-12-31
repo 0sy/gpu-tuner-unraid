@@ -35,10 +35,6 @@ Optional GPU Tuner 1.4.0 config files in appdata:
 - `ui/.config/gpu-tuner/hosts.json` — remote machine definitions
 - `state/state.json` — saved GPU settings
 
-## Publishing
-
-Run the **Publish Unraid image** GitHub Actions workflow with a version such as `1.4.0-unraid.1-beta.1`. It builds, runs the Unraid/upstream test suites and installed-image smoke tests, and pushes both the version tag and `:latest` to GHCR. Existing CA-installed containers using `:latest` detect the new registry digest; use **Force Update** if Unraid's update checker shows stale status.
-
 ## Security
 
 - The WebUI is served over HTTP inside the container. Use a trusted LAN or place it behind an HTTPS reverse proxy/VPN before exposing it beyond your local network.
