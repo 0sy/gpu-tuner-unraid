@@ -45,6 +45,26 @@ def check_png(data):
 
 def check_xml(data, filename):
     root = ET.fromstring(data)
+    if root.tag == "Plugin":
+        for tag in (
+            "Name", "PluginURL", "Support", "Project", "Overview",
+            "Category", "Icon", "License",
+        ):
+            require((root.findtext(tag) or "").strip(), f"{filename}: missing {tag}")
+        require(
+            root.findtext("PluginURL")
+            == "https://raw.githubusercontent.com/0sy/gpu-tuner-unraid-plugin/main/gpu-tuner.plg",
+            f"{filename}: PluginURL must match the native plugin manifest",
+        )
+        require(
+            root.findtext("Support").startswith("https://github.com/0sy/gpu-tuner-unraid-plugin"),
+            f"{filename}: plugin Support link must point to the plugin repository",
+        )
+        require(
+            root.findtext("Icon") == "https://raw.githubusercontent.com/0sy/gpu-tuner-unraid-plugin/main/icon.png",
+            f"{filename}: plugin Icon must point to the public plugin icon",
+        )
+        return
     require(root.findtext("Icon") == ICON_URL, f"{filename}: Icon must point to the public icon.png")
     if root.tag == "Container":
         for target in ("GPU_TUNER_PUBLIC_URL", "GPU_TUNER_INITIAL_PASSWORD"):
@@ -70,7 +90,7 @@ def main():
     args = parser.parse_args()
     icon = (ROOT / "icon.png").read_bytes()
     check_png(icon)
-    for filename in ("templates/gpu-tuner.xml", "ca_profile.xml"):
+    for filename in ("templates/gpu-tuner.xml", "plugins/gpu-tuner-plugin.xml", "ca_profile.xml"):
         check_xml((ROOT / filename).read_bytes(), filename)
     print("PASS: valid PNG references; release WebUI URL and initial password are blank and required")
     if args.public:
@@ -78,7 +98,7 @@ def main():
         require(content_type == "image/png", "Public icon must be served as image/png")
         check_png(public)
         require(public == icon, "Public icon differs from the release checkout; push icon.png first")
-        for filename in ("templates/gpu-tuner.xml", "ca_profile.xml"):
+        for filename in ("templates/gpu-tuner.xml", "plugins/gpu-tuner-plugin.xml", "ca_profile.xml"):
             data, _ = fetch(BASE + filename)
             check_xml(data, filename)
         print("PASS: anonymous public icon/template/profile downloads use the validated PNG")
