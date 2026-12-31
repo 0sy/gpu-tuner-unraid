@@ -4,8 +4,6 @@ Unraid Docker packaging of [willboyden/gpu-tuner](https://github.com/willboyden/
 
 A native Unraid plugin version is available in [0sy/gpu-tuner-unraid-plugin](https://github.com/0sy/gpu-tuner-unraid-plugin). Do not install or run both versions at the same time; they control the same GPUs and default to port `8765`.
 
-**Next beta release:** `1.4.0-unraid.1-beta.1` merges upstream GPU Tuner 1.4.0 (Help panel, `(i)` pop-ups, read-only Config files builder and config validation) into the Unraid container. The currently published `latest` image points to `1.3.1-unraid.1-beta.3`; publish `1.4.0-unraid.1-beta.1` through the image workflow before updating the listing.
-
 Read the [Unraid installation and operation guide](docs/unraid.md) for template setup, credential recovery, remembered-login behavior, networking and old-layout migration.
 
 ## Features
